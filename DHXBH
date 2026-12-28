@@ -1,0 +1,766 @@
+local Players = game:GetService("Players")
+local Workspace = game:GetService("Workspace")
+local RunService = game:GetService("RunService")
+local TweenService = game:GetService("TweenService")
+local VirtualInputManager = game:GetService("VirtualInputManager")
+
+local player = Players.LocalPlayer
+local playerGui = player:WaitForChild("PlayerGui")
+
+-- تنظيف أي نسخة سابقة
+local old = playerGui:FindFirstChild("BHR_CrateMaster")
+if old then old:Destroy() end
+
+-- تعريف التبويبات الـ 4 وجميع البكجات والأسعار
+local categories = {
+	{
+		id = "weapons",
+		label = "أسلحة",
+		menuKey = "weapon crates",
+		items = {
+			{ name = "Basic", price = "$55" },
+			{ name = "Advanced", price = "$110" },
+			{ name = "Superior", price = "$590" },
+			{ name = "Elite", price = "$4,550" },
+			{ name = "Legendary", price = "$23,800" },
+		},
+	},
+	{
+		id = "cars",
+		label = "سيارات",
+		menuKey = "car cases",
+		items = {
+			{ name = "Basic", price = "$500" },
+			{ name = "Rare", price = "$1,550" },
+			{ name = "Elite", price = "$16,500" },
+			{ name = "Omega", price = "$200,000" },
+		},
+	},
+	{
+		id = "ammo",
+		label = "طلق",
+		menuKey = "ammo crate",
+		items = {
+			{ name = "Rifle Ammo", price = "$150" },
+			{ name = "Pistol Ammo", price = "$100" },
+			{ name = "Shotgun Ammo", price = "$200" },
+			{ name = "Rocket Ammo", price = "$1,800" },
+			{ name = "Snowball Rockets", price = "$2,500" },
+		},
+	},
+	{
+		id = "mods",
+		label = "تعديل",
+		menuKey = "gunsmith",
+		items = {
+			{ name = "Sights", price = "$14,500" },
+			{ name = "Grips & Mags", price = "$42,200" },
+			{ name = "Wraps I", price = "$9,650" },
+			{ name = "Wraps II", price = "$44,800" },
+		},
+	},
+}
+
+local counts = { 1, 3, 5, 10, 25, 50, 0 } -- 0 = لا نهائي
+local ranges = { 5, 10, 18, 28 } -- المسافة بالـ Studs
+
+local state = {
+	catIndex = 1, -- أسلحة افتراضياً
+	itemIndex = 5, -- Legendary افتراضياً
+	countIndex = 4, -- x10
+	targetCount = 10,
+	rangeIndex = 2, -- 10 Studs
+	rangeStuds = 10,
+	opened = 0,
+	running = false,
+	autoSkip = true,
+	savedPositions = {},
+	status = "جاهز",
+}
+
+local function norm(s)
+	return string.lower(tostring(s or ""))
+end
+
+local function getCurrentCat()
+	return categories[state.catIndex]
+end
+
+local function getCurrentItem()
+	local cat = getCurrentCat()
+	if state.itemIndex > #cat.items then
+		state.itemIndex = 1
+	end
+	return cat.items[state.itemIndex]
+end
+
+local function getHRP()
+	local char = player.Character
+	return char and char:FindFirstChild("HumanoidRootPart")
+end
+
+local function ensureCameraSafe()
+	local cam = Workspace.CurrentCamera
+	local char = player.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	if cam and hum and cam.CameraSubject == nil then
+		cam.CameraSubject = hum
+	end
+end
+
+local function isGuiReallyVisible(obj)
+	if not obj or not obj.Parent then return false end
+	local cur = obj
+	while cur and cur ~= playerGui do
+		if cur:IsA("ScreenGui") and not cur.Enabled then return false end
+		if cur:IsA("GuiObject") and not cur.Visible then return false end
+		cur = cur.Parent
+	end
+	return true
+end
+
+local function getAllText(obj)
+	local parts = { norm(obj.Name) }
+	if obj:IsA("TextButton") or obj:IsA("TextLabel") then
+		table.insert(parts, norm(obj.Text))
+	end
+	for _, d in ipairs(obj:GetDescendants()) do
+		if d:IsA("TextLabel") or d:IsA("TextButton") then
+			table.insert(parts, norm(d.Text))
+		end
+	end
+	return table.concat(parts, " ")
+end
+
+local function matchesWord(text, word)
+	local w = norm(word)
+	return string.find(" " .. text .. " ", "[^%w]" .. w .. "[^%w]") ~= nil
+		or string.find(text, w, 1, true) ~= nil
+end
+
+local function forceClick(btn)
+	if not btn or not btn.Parent then return false end
+	local clicked = false
+
+	if typeof(firesignal) == "function" then
+		for _, ev in ipairs({ "Activated", "MouseButton1Click", "MouseButton1Down", "MouseButton1Up" }) do
+			local ok = pcall(function() firesignal(btn[ev]) end)
+			if ok then clicked = true end
+		end
+	end
+
+	if typeof(getconnections) == "function" then
+		for _, ev in ipairs({ btn.Activated, btn.MouseButton1Click, btn.MouseButton1Down }) do
+			local ok, conns = pcall(getconnections, ev)
+			if ok and type(conns) == "table" then
+				for _, c in ipairs(conns) do
+					pcall(function()
+						if c.Fire then
+							c:Fire()
+							clicked = true
+						elseif c.Function then
+							task.spawn(c.Function)
+							clicked = true
+						end
+					end)
+				end
+			end
+		end
+	end
+
+	if isGuiReallyVisible(btn) and btn.AbsoluteSize.X > 4 and btn.AbsoluteSize.Y > 4 then
+		local pos = btn.AbsolutePosition + (btn.AbsoluteSize / 2)
+		pcall(function()
+			VirtualInputManager:SendMouseButtonEvent(pos.X, pos.Y, 0, true, game, 1)
+			task.wait(0.01)
+			VirtualInputManager:SendMouseButtonEvent(pos.X, pos.Y, 0, false, game, 1)
+			clicked = true
+		end)
+	end
+
+	return clicked
+end
+
+local function scrollActiveList(targetName, cat)
+	local hud = playerGui:FindFirstChild("BHR_CrateMaster")
+	local idx = state.itemIndex
+	local total = #cat.items
+	for _, s in ipairs(playerGui:GetDescendants()) do
+		if s:IsA("ScrollingFrame") and isGuiReallyVisible(s) then
+			if hud and s:IsDescendantOf(hud) then continue end
+			local txt = getAllText(s)
+			if matchesWord(txt, norm(targetName)) or matchesWord(txt, norm(cat.items[1].name)) then
+				local ratio = total > 1 and ((idx - 1) / (total - 1)) or 0
+				s.CanvasPosition = Vector2.new(0, s.AbsoluteCanvasSize.Y * ratio)
+			end
+		end
+	end
+end
+
+local function findExactItemButton(targetName, cat)
+	local targetLower = norm(targetName)
+	local hud = playerGui:FindFirstChild("BHR_CrateMaster")
+	for _, d in ipairs(playerGui:GetDescendants()) do
+		if (d:IsA("TextButton") or d:IsA("ImageButton")) and isGuiReallyVisible(d) then
+			if hud and d:IsDescendantOf(hud) then continue end
+			local txt = getAllText(d)
+			if matchesWord(txt, targetLower) then
+				local hasOther = false
+				for _, other in ipairs(cat.items) do
+					local ol = norm(other.name)
+					if ol ~= targetLower and matchesWord(txt, ol) then
+						hasOther = true
+						break
+					end
+				end
+				if not hasOther then return d end
+			end
+		end
+	end
+	return nil
+end
+
+local function findSafeBuyButton(targetName)
+	local targetLower = norm(targetName)
+	local hud = playerGui:FindFirstChild("BHR_CrateMaster")
+	for _, d in ipairs(playerGui:GetDescendants()) do
+		if (d:IsA("TextButton") or d:IsA("ImageButton")) and isGuiReallyVisible(d) then
+			if hud and d:IsDescendantOf(hud) then continue end
+			local txt = getAllText(d)
+			if matchesWord(txt, "buy") or matchesWord(txt, "purchase") then
+				local parent = d.Parent
+				local checkLevels = 0
+				while parent and parent ~= playerGui and checkLevels < 5 do
+					if matchesWord(getAllText(parent), targetLower) then
+						return d
+					end
+					parent = parent.Parent
+					checkLevels += 1
+				end
+			end
+		end
+	end
+	return nil
+end
+
+local function findSkipButton()
+	local hud = playerGui:FindFirstChild("BHR_CrateMaster")
+	for _, d in ipairs(playerGui:GetDescendants()) do
+		if (d:IsA("TextButton") or d:IsA("ImageButton")) and isGuiReallyVisible(d) then
+			if hud and d:IsDescendantOf(hud) then continue end
+			local txt = getAllText(d)
+			if matchesWord(txt, "skip") or matchesWord(txt, "تخطي") then
+				return d
+			end
+		end
+	end
+	return nil
+end
+
+local function doSkip()
+	local b = findSkipButton()
+	if b then
+		forceClick(b)
+		return true
+	end
+	return false
+end
+
+local function isNearSavedCircle()
+	local cat = getCurrentCat()
+	local pos = state.savedPositions[cat.id]
+	if not pos then
+		return true, 0
+	end
+	local hrp = getHRP()
+	if not hrp then return false, 999 end
+	local dist = (hrp.Position - pos).Magnitude
+	return dist <= state.rangeStuds, math.floor(dist)
+end
+
+-- ==========================================
+-- واجهة BHR OBSIDIAN BLACK بالعرض (أفقية)
+-- ==========================================
+local rainbowGradients = {}
+local rainbowTexts = {}
+
+local function addRainbowBorder(parent, thickness)
+	local st = Instance.new("UIStroke")
+	st.Thickness = thickness or 1.2
+	st.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+	st.Color = Color3.new(1, 1, 1)
+	st.Parent = parent
+
+	local grad = Instance.new("UIGradient")
+	grad.Color = ColorSequence.new({
+		ColorSequenceKeypoint.new(0.00, Color3.fromRGB(255, 45, 120)),
+		ColorSequenceKeypoint.new(0.25, Color3.fromRGB(255, 195, 50)),
+		ColorSequenceKeypoint.new(0.50, Color3.fromRGB(40, 255, 160)),
+		ColorSequenceKeypoint.new(0.75, Color3.fromRGB(60, 175, 255)),
+		ColorSequenceKeypoint.new(1.00, Color3.fromRGB(185, 70, 255)),
+	})
+	grad.Parent = st
+	table.insert(rainbowGradients, grad)
+	return st
+end
+
+local gui = Instance.new("ScreenGui")
+gui.Name = "BHR_CrateMaster"
+gui.ResetOnSpawn = false
+gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+gui.Parent = playerGui
+
+-- شارة حقوق BHR عند الضغط على X
+local bhrBadge = Instance.new("TextButton")
+bhrBadge.Name = "BHR_RightsBadge"
+bhrBadge.Size = UDim2.new(0, 126, 0, 32)
+bhrBadge.Position = UDim2.new(0.5, -63, 0, 10)
+bhrBadge.BackgroundColor3 = Color3.fromRGB(6, 6, 8)
+bhrBadge.TextColor3 = Color3.new(1, 1, 1)
+bhrBadge.Font = Enum.Font.GothamBlack
+bhrBadge.TextSize = 12
+bhrBadge.Text = "★ حقوق BHR ★"
+bhrBadge.Visible = false
+bhrBadge.Active = true
+bhrBadge.Draggable = true
+bhrBadge.Parent = gui
+Instance.new("UICorner", bhrBadge).CornerRadius = UDim.new(0, 9)
+addRainbowBorder(bhrBadge, 1.8)
+table.insert(rainbowTexts, bhrBadge)
+
+-- البطاقة الرئيسية (بالعرض - أفقية ومدمجة بالأعلى)
+local panel = Instance.new("Frame")
+panel.Name = "MainPanel"
+panel.Size = UDim2.new(0, 520, 0, 124)
+panel.Position = UDim2.new(0.5, -260, 0, 8)
+panel.BackgroundColor3 = Color3.fromRGB(6, 6, 8)
+panel.BackgroundTransparency = 0.03
+panel.ClipsDescendants = true
+panel.Active = true
+panel.Draggable = true
+panel.Parent = gui
+Instance.new("UICorner", panel).CornerRadius = UDim.new(0, 13)
+addRainbowBorder(panel, 2.0)
+
+local panelScale = Instance.new("UIScale")
+panelScale.Scale = 1
+panelScale.Parent = panel
+
+-- الصف العلوي (الشعار + التبويبات الـ 4 + زر X)
+local header = Instance.new("Frame")
+header.Size = UDim2.new(1, 0, 0, 38)
+header.BackgroundColor3 = Color3.fromRGB(10, 10, 13)
+header.BorderSizePixel = 0
+header.Parent = panel
+
+local hLine = Instance.new("Frame")
+hLine.Size = UDim2.new(1, -20, 0, 1.5)
+hLine.Position = UDim2.new(0, 10, 1, -2)
+hLine.BackgroundColor3 = Color3.new(1, 1, 1)
+hLine.BorderSizePixel = 0
+hLine.Parent = header
+local hGrad = Instance.new("UIGradient")
+hGrad.Color = ColorSequence.new({
+	ColorSequenceKeypoint.new(0.0, Color3.fromRGB(255, 50, 130)),
+	ColorSequenceKeypoint.new(0.5, Color3.fromRGB(50, 255, 175)),
+	ColorSequenceKeypoint.new(1.0, Color3.fromRGB(110, 95, 255)),
+})
+hGrad.Parent = hLine
+table.insert(rainbowGradients, hGrad)
+
+local brandPill = Instance.new("TextLabel")
+brandPill.Size = UDim2.new(0, 46, 0, 22)
+brandPill.Position = UDim2.new(0, 10, 0.5, -11)
+brandPill.BackgroundColor3 = Color3.fromRGB(14, 14, 18)
+brandPill.TextColor3 = Color3.new(1, 1, 1)
+brandPill.Font = Enum.Font.GothamBlack
+brandPill.TextSize = 11
+brandPill.Text = "BHR"
+brandPill.Parent = header
+Instance.new("UICorner", brandPill).CornerRadius = UDim.new(0, 6)
+addRainbowBorder(brandPill, 1.2)
+table.insert(rainbowTexts, brandPill)
+
+-- التبويبات الـ 4 في وسط الهيدر بالعرض
+local tabRow = Instance.new("Frame")
+tabRow.Size = UDim2.new(1, -110, 0, 24)
+tabRow.Position = UDim2.new(0, 66, 0.5, -12)
+tabRow.BackgroundTransparency = 1
+tabRow.Parent = header
+
+local tabButtons = {}
+local tabLayout = Instance.new("UIListLayout")
+tabLayout.FillDirection = Enum.FillDirection.Horizontal
+tabLayout.Padding = UDim.new(0, 6)
+tabLayout.Parent = tabRow
+
+for i, cat in ipairs(categories) do
+	local tb = Instance.new("TextButton")
+	tb.Size = UDim2.new(0.25, -4.5, 1, 0)
+	tb.BackgroundColor3 = (i == state.catIndex) and Color3.fromRGB(26, 28, 42) or Color3.fromRGB(12, 12, 16)
+	tb.TextColor3 = (i == state.catIndex) and Color3.new(1, 1, 1) or Color3.fromRGB(170, 175, 190)
+	tb.Font = Enum.Font.GothamBold
+	tb.TextSize = 11
+	tb.Text = cat.label
+	tb.Parent = tabRow
+	Instance.new("UICorner", tb).CornerRadius = UDim.new(0, 6)
+	addRainbowBorder(tb, (i == state.catIndex) and 1.3 or 0.7)
+	tabButtons[i] = tb
+end
+
+local closeBtn = Instance.new("TextButton")
+closeBtn.Size = UDim2.new(0, 24, 0, 22)
+closeBtn.Position = UDim2.new(1, -32, 0.5, -11)
+closeBtn.BackgroundColor3 = Color3.fromRGB(20, 20, 26)
+closeBtn.TextColor3 = Color3.fromRGB(255, 80, 95)
+closeBtn.Font = Enum.Font.GothamBlack
+closeBtn.TextSize = 12
+closeBtn.Text = "X"
+closeBtn.Parent = header
+Instance.new("UICorner", closeBtn).CornerRadius = UDim.new(0, 7)
+
+-- الصف الأوسط: جميع أزرار التحكم جنب بعض بالعرض
+local ctrlRow = Instance.new("Frame")
+ctrlRow.Size = UDim2.new(1, -20, 0, 36)
+ctrlRow.Position = UDim2.new(0, 10, 0, 46)
+ctrlRow.BackgroundTransparency = 1
+ctrlRow.Parent = panel
+
+local itemBtn = Instance.new("TextButton")
+itemBtn.Size = UDim2.new(0, 152, 1, 0)
+itemBtn.Position = UDim2.new(0, 0, 0, 0)
+itemBtn.BackgroundColor3 = Color3.fromRGB(13, 13, 17)
+itemBtn.TextColor3 = Color3.fromRGB(250, 250, 255)
+itemBtn.Font = Enum.Font.GothamBold
+itemBtn.TextSize = 11
+itemBtn.TextTruncate = Enum.TextTruncate.AtEnd
+itemBtn.Text = "Legendary • $23,800"
+itemBtn.Parent = ctrlRow
+Instance.new("UICorner", itemBtn).CornerRadius = UDim.new(0, 8)
+addRainbowBorder(itemBtn, 1.1)
+
+local minusBtn = Instance.new("TextButton")
+minusBtn.Size = UDim2.new(0, 26, 1, 0)
+minusBtn.Position = UDim2.new(0, 158, 0, 0)
+minusBtn.BackgroundColor3 = Color3.fromRGB(15, 15, 20)
+minusBtn.TextColor3 = Color3.new(1, 1, 1)
+minusBtn.Font = Enum.Font.GothamBlack
+minusBtn.TextSize = 14
+minusBtn.Text = "-"
+minusBtn.Parent = ctrlRow
+Instance.new("UICorner", minusBtn).CornerRadius = UDim.new(0, 7)
+addRainbowBorder(minusBtn, 1.0)
+
+local countLbl = Instance.new("TextLabel")
+countLbl.Size = UDim2.new(0, 38, 1, 0)
+countLbl.Position = UDim2.new(0, 187, 0, 0)
+countLbl.BackgroundColor3 = Color3.fromRGB(11, 11, 15)
+countLbl.TextColor3 = Color3.new(1, 1, 1)
+countLbl.Font = Enum.Font.GothamBlack
+countLbl.TextSize = 11
+countLbl.Text = "x10"
+countLbl.Parent = ctrlRow
+Instance.new("UICorner", countLbl).CornerRadius = UDim.new(0, 7)
+addRainbowBorder(countLbl, 1.0)
+
+local plusBtn = Instance.new("TextButton")
+plusBtn.Size = UDim2.new(0, 26, 1, 0)
+plusBtn.Position = UDim2.new(0, 228, 0, 0)
+plusBtn.BackgroundColor3 = Color3.fromRGB(15, 15, 20)
+plusBtn.TextColor3 = Color3.new(1, 1, 1)
+plusBtn.Font = Enum.Font.GothamBlack
+plusBtn.TextSize = 14
+plusBtn.Text = "+"
+plusBtn.Parent = ctrlRow
+Instance.new("UICorner", plusBtn).CornerRadius = UDim.new(0, 7)
+addRainbowBorder(plusBtn, 1.0)
+
+local savePosBtn = Instance.new("TextButton")
+savePosBtn.Size = UDim2.new(0, 76, 1, 0)
+savePosBtn.Position = UDim2.new(0, 260, 0, 0)
+savePosBtn.BackgroundColor3 = Color3.fromRGB(15, 15, 20)
+savePosBtn.TextColor3 = Color3.fromRGB(230, 230, 240)
+savePosBtn.Font = Enum.Font.GothamBold
+savePosBtn.TextSize = 11
+savePosBtn.Text = "حفظ الدائرة"
+savePosBtn.Parent = ctrlRow
+Instance.new("UICorner", savePosBtn).CornerRadius = UDim.new(0, 7)
+addRainbowBorder(savePosBtn, 1.0)
+
+local rangeBtn = Instance.new("TextButton")
+rangeBtn.Size = UDim2.new(0, 66, 1, 0)
+rangeBtn.Position = UDim2.new(0, 342, 0, 0)
+rangeBtn.BackgroundColor3 = Color3.fromRGB(15, 15, 20)
+rangeBtn.TextColor3 = Color3.fromRGB(230, 230, 240)
+rangeBtn.Font = Enum.Font.GothamBold
+rangeBtn.TextSize = 11
+rangeBtn.Text = "مدى: 10"
+rangeBtn.Parent = ctrlRow
+Instance.new("UICorner", rangeBtn).CornerRadius = UDim.new(0, 7)
+addRainbowBorder(rangeBtn, 1.0)
+
+local runBtn = Instance.new("TextButton")
+runBtn.Size = UDim2.new(0, 86, 1, 0)
+runBtn.Position = UDim2.new(0, 414, 0, 0)
+runBtn.BackgroundColor3 = Color3.fromRGB(18, 130, 80)
+runBtn.TextColor3 = Color3.new(1, 1, 1)
+runBtn.Font = Enum.Font.GothamBlack
+runBtn.TextSize = 12
+runBtn.Text = "ابدأ"
+runBtn.Parent = ctrlRow
+Instance.new("UICorner", runBtn).CornerRadius = UDim.new(0, 8)
+addRainbowBorder(runBtn, 1.4)
+
+-- الصف السفلي: شريط التقدم + الحالة + التوقيع
+local progBg = Instance.new("Frame")
+progBg.Size = UDim2.new(1, -20, 0, 6)
+progBg.Position = UDim2.new(0, 10, 0, 90)
+progBg.BackgroundColor3 = Color3.fromRGB(18, 18, 24)
+progBg.BorderSizePixel = 0
+progBg.Parent = panel
+Instance.new("UICorner", progBg).CornerRadius = UDim.new(1, 0)
+
+local progFill = Instance.new("Frame")
+progFill.Size = UDim2.new(0, 0, 1, 0)
+progFill.BackgroundColor3 = Color3.new(1, 1, 1)
+progFill.BorderSizePixel = 0
+progFill.Parent = progBg
+Instance.new("UICorner", progFill).CornerRadius = UDim.new(1, 0)
+local pFillGrad = Instance.new("UIGradient")
+pFillGrad.Color = hGrad.Color
+pFillGrad.Parent = progFill
+table.insert(rainbowGradients, pFillGrad)
+
+local statusLbl = Instance.new("TextLabel")
+statusLbl.Size = UDim2.new(0.68, -10, 0, 18)
+statusLbl.Position = UDim2.new(0, 10, 0, 100)
+statusLbl.BackgroundTransparency = 1
+statusLbl.TextColor3 = Color3.fromRGB(220, 225, 235)
+statusLbl.Font = Enum.Font.GothamSemibold
+statusLbl.TextSize = 11
+statusLbl.TextXAlignment = Enum.TextXAlignment.Left
+statusLbl.TextTruncate = Enum.TextTruncate.AtEnd
+statusLbl.Text = "0/10 • جاهز"
+statusLbl.Parent = panel
+
+local creditLbl = Instance.new("TextLabel")
+creditLbl.Size = UDim2.new(0.32, -10, 0, 18)
+creditLbl.Position = UDim2.new(0.68, 0, 0, 100)
+creditLbl.BackgroundTransparency = 1
+creditLbl.TextColor3 = Color3.fromRGB(150, 155, 175)
+creditLbl.Font = Enum.Font.GothamBlack
+creditLbl.TextSize = 10
+creditLbl.TextXAlignment = Enum.TextXAlignment.Right
+creditLbl.Text = "MADE BY BHR"
+creditLbl.Parent = panel
+table.insert(rainbowTexts, creditLbl)
+
+local function updateUI()
+	local cat = getCurrentCat()
+	local item = getCurrentItem()
+
+	for i, tb in ipairs(tabButtons) do
+		local active = (i == state.catIndex)
+		tb.BackgroundColor3 = active and Color3.fromRGB(28, 30, 46) or Color3.fromRGB(12, 12, 16)
+		tb.TextColor3 = active and Color3.new(1, 1, 1) or Color3.fromRGB(165, 170, 185)
+	end
+
+	itemBtn.Text = item.name .. " • " .. item.price
+	countLbl.Text = state.targetCount == 0 and "∞" or ("x" .. tostring(state.targetCount))
+	rangeBtn.Text = "مدى: " .. tostring(state.rangeStuds)
+
+	if state.savedPositions[cat.id] then
+		savePosBtn.Text = "محفوظ ✓"
+		savePosBtn.TextColor3 = Color3.fromRGB(70, 235, 145)
+	else
+		savePosBtn.Text = "حفظ الدائرة"
+		savePosBtn.TextColor3 = Color3.fromRGB(230, 230, 240)
+	end
+
+	local prog = state.targetCount == 0
+		and tostring(state.opened)
+		or (tostring(state.opened) .. "/" .. tostring(state.targetCount))
+	statusLbl.Text = prog .. " • " .. state.status
+
+	local ratio = 0
+	if state.targetCount > 0 then
+		ratio = math.clamp(state.opened / state.targetCount, 0, 1)
+	elseif state.running then
+		ratio = 1
+	end
+	TweenService:Create(progFill, TweenInfo.new(0.18), { Size = UDim2.new(ratio, 0, 1, 0) }):Play()
+end
+
+for i, tb in ipairs(tabButtons) do
+	tb.MouseButton1Click:Connect(function()
+		state.catIndex = i
+		state.itemIndex = 1
+		state.status = categories[i].label
+		updateUI()
+	end)
+end
+
+local function playOpenAnim()
+	panel.Visible = true
+	bhrBadge.Visible = false
+	panelScale.Scale = 0.88
+	TweenService:Create(
+		panelScale,
+		TweenInfo.new(0.24, Enum.EasingStyle.Back, Enum.EasingDirection.Out),
+		{ Scale = 1 }
+	):Play()
+end
+
+closeBtn.MouseButton1Click:Connect(function()
+	panel.Visible = false
+	bhrBadge.Visible = true
+end)
+
+bhrBadge.MouseButton1Click:Connect(playOpenAnim)
+
+itemBtn.MouseButton1Click:Connect(function()
+	local cat = getCurrentCat()
+	state.itemIndex = (state.itemIndex % #cat.items) + 1
+	state.status = cat.items[state.itemIndex].name
+	updateUI()
+end)
+
+local function setCountIdx(idx)
+	state.countIndex = ((idx - 1) % #counts) + 1
+	state.targetCount = counts[state.countIndex]
+	updateUI()
+end
+
+minusBtn.MouseButton1Click:Connect(function() setCountIdx(state.countIndex - 1) end)
+plusBtn.MouseButton1Click:Connect(function() setCountIdx(state.countIndex + 1) end)
+
+savePosBtn.MouseButton1Click:Connect(function()
+	local hrp = getHRP()
+	local cat = getCurrentCat()
+	if hrp then
+		state.savedPositions[cat.id] = hrp.Position
+		state.status = "انحفظت دائرة " .. cat.label
+	else
+		state.status = "لا يوجد موقع"
+	end
+	updateUI()
+end)
+
+rangeBtn.MouseButton1Click:Connect(function()
+	state.rangeIndex = (state.rangeIndex % #ranges) + 1
+	state.rangeStuds = ranges[state.rangeIndex]
+	state.status = "المدى " .. tostring(state.rangeStuds)
+	updateUI()
+end)
+
+runBtn.MouseButton1Click:Connect(function()
+	state.running = not state.running
+	if state.running then
+		state.opened = 0
+		state.status = "شغال"
+		runBtn.Text = "إيقاف"
+		runBtn.BackgroundColor3 = Color3.fromRGB(190, 40, 60)
+	else
+		state.status = "موقوف"
+		runBtn.Text = "ابدأ"
+		runBtn.BackgroundColor3 = Color3.fromRGB(18, 130, 80)
+	end
+	updateUI()
+end)
+
+-- خيط دوران الرينبو الناعم على الحواف والشعارات
+local rot = 0
+local hue = 0
+RunService.RenderStepped:Connect(function(dt)
+	if not gui.Parent then return end
+	rot = (rot + dt * 95) % 360
+	hue = (hue + dt * 0.25) % 1
+
+	for i, g in ipairs(rainbowGradients) do
+		g.Rotation = (rot + (i * 22)) % 360
+	end
+	for i, t in ipairs(rainbowTexts) do
+		t.TextColor3 = Color3.fromHSV((hue + (i * 0.14)) % 1, 0.85, 1)
+	end
+end)
+
+-- خيط التخطي السريع وإصلاح الكاميرا عند الحاجة فقط
+task.spawn(function()
+	while gui.Parent do
+		if state.autoSkip then doSkip() end
+		ensureCameraSafe()
+		task.wait(0.05)
+	end
+end)
+
+-- خيط الشراء الحقيقي المتواصل
+task.spawn(function()
+	while gui.Parent do
+		if state.running then
+			local cat = getCurrentCat()
+			local item = getCurrentItem()
+			local targetName = item.name
+
+			if state.targetCount > 0 and state.opened >= state.targetCount then
+				state.running = false
+				state.status = "اكتمل ✓"
+				runBtn.Text = "ابدأ"
+				runBtn.BackgroundColor3 = Color3.fromRGB(18, 130, 80)
+				updateUI()
+			else
+				local near, dist = isNearSavedCircle()
+				if not near then
+					state.status = "قرّب لدائرة " .. cat.label .. " (" .. tostring(dist) .. ")"
+					updateUI()
+					task.wait(0.2)
+				else
+					local buyBtn = findSafeBuyButton(targetName)
+
+					if not buyBtn then
+						scrollActiveList(targetName, cat)
+						local card = findExactItemButton(targetName, cat)
+						if card then
+							state.status = "فتح " .. targetName
+							updateUI()
+							forceClick(card)
+							task.wait(0.14)
+							buyBtn = findSafeBuyButton(targetName)
+						end
+					end
+
+					if buyBtn then
+						state.status = "شراء " .. targetName
+						updateUI()
+						forceClick(buyBtn)
+
+						local waited = 0
+						local skipDone = false
+						while waited < 2.6 and state.running do
+							if doSkip() then
+								skipDone = true
+								break
+							end
+							waited += task.wait(0.05)
+						end
+
+						if skipDone or not isGuiReallyVisible(buyBtn) then
+							state.opened += 1
+							state.status = "تم فتح #" .. tostring(state.opened)
+							updateUI()
+						end
+
+						task.wait(0.18)
+					else
+						state.status = "افتح " .. cat.label
+						updateUI()
+						task.wait(0.2)
+					end
+				end
+			end
+		else
+			task.wait(0.1)
+		end
+	end
+end)
+
+updateUI()
